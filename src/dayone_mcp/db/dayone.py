@@ -454,3 +454,46 @@ class DayOneDB:
 
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to get entries by date: {e}")
+
+    def get_entries_modified_since(self, since_timestamp: float) -> list[Entry]:
+        """Get all entries modified since a given timestamp.
+
+        Used for incremental FTS index sync.
+
+        Args:
+            since_timestamp: Core Data timestamp (seconds since 2001-01-01).
+                            Use 0 to get all entries.
+
+        Returns:
+            List of Entry objects modified after the timestamp
+        """
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+
+            query = """
+                SELECT
+                    e.ZUUID as uuid,
+                    e.ZRICHTEXTJSON as rich_text,
+                    e.ZMARKDOWNTEXT as markdown_text,
+                    e.ZCREATIONDATE as creation_date,
+                    e.ZMODIFIEDDATE as modified_date,
+                    e.ZSTARRED as starred,
+                    e.ZTIMEZONE as timezone,
+                    j.ZNAME as journal_name,
+                    e.ZLOCATION as location,
+                    e.ZWEATHER as weather
+                FROM ZENTRY e
+                LEFT JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK
+                WHERE e.ZMODIFIEDDATE > ?
+                ORDER BY e.ZMODIFIEDDATE ASC
+            """
+
+            cursor.execute(query, (since_timestamp,))
+            entries = [self._row_to_entry(row, cursor) for row in cursor.fetchall()]
+
+            conn.close()
+            return entries
+
+        except sqlite3.Error as e:
+            raise DayOneDBError(f"Failed to get modified entries: {e}")

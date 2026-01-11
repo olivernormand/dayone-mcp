@@ -2,15 +2,16 @@
 
 from fastmcp import FastMCP
 
-from .db import DayOneDB, DayOneDBError
+from .db import DayOneDB, DayOneDBError, FTSIndex, FTSError
 from .tools import DayOneCLI, DayOneCLIError
 
 # Initialize FastMCP server
 mcp = FastMCP("Day One")
 
-# Initialize database and CLI (lazy - will fail gracefully if not available)
+# Initialize database, CLI, and FTS (lazy - will fail gracefully if not available)
 _db: DayOneDB | None = None
 _cli: DayOneCLI | None = None
+_fts: FTSIndex | None = None
 
 
 def get_db() -> DayOneDB:
@@ -27,6 +28,14 @@ def get_cli() -> DayOneCLI:
     if _cli is None:
         _cli = DayOneCLI()
     return _cli
+
+
+def get_fts() -> FTSIndex:
+    """Get or initialize the FTS index."""
+    global _fts
+    if _fts is None:
+        _fts = FTSIndex()
+    return _fts
 
 
 # =============================================================================
@@ -314,6 +323,147 @@ def create_entry(
 
     except DayOneCLIError as e:
         return f"Error creating entry: {e}"
+
+
+# =============================================================================
+# FTS Tools (Full-Text Search)
+# =============================================================================
+
+
+@mcp.tool
+def fts_search(
+    query: str,
+    limit: int = 20,
+    journal: str | None = None,
+    starred_only: bool = False,
+    year: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    full_text: bool = False,
+) -> str:
+    """Full-text search with relevance ranking.
+
+    Uses FTS5 for fast, ranked search results. Must run fts_sync first
+    to build/update the search index.
+
+    Query syntax:
+        - Basic terms: startup ideas (matches entries with both words)
+        - Phrases: "morning run" (exact phrase match)
+        - Prefix: build* (matches build, building, builder)
+        - Boolean NOT: startup NOT fintech (has startup, excludes fintech)
+        - Boolean AND: startup AND ideas (explicit AND, same as space)
+        - Boolean OR: startup OR ideas (either term)
+        - Proximity: NEAR(morning run, 5) (words within 5 tokens of each other)
+
+    Note: "AND NOT" is not valid syntax - use just "NOT" instead.
+
+    Results are ranked by relevance (BM25), not by date.
+
+    Args:
+        query: FTS5 search query (see syntax above)
+        limit: Maximum number of results (default 20)
+        journal: Optional journal name filter
+        starred_only: Only return starred entries
+        year: Optional year filter (e.g., 2024)
+        date_from: Optional start date filter (YYYY-MM-DD)
+        date_to: Optional end date filter (YYYY-MM-DD)
+        full_text: If True, returns complete entry text instead of snippet
+
+    Returns:
+        Formatted search results with relevance-ranked snippets
+    """
+    try:
+        fts = get_fts()
+        results = fts.search(
+            query=query,
+            limit=limit,
+            journal=journal,
+            starred_only=starred_only,
+            year=year,
+            date_from=date_from,
+            date_to=date_to,
+        )
+
+        if not results:
+            return f"No entries found matching '{query}'. Have you run fts_sync?"
+
+        lines = [f"Found {len(results)} results for '{query}':\n"]
+
+        for i, result in enumerate(results, 1):
+            date_str = result.creation_date.strftime("%Y-%m-%d") if result.creation_date else "Unknown"
+            starred = " *" if result.starred else ""
+            tags = f" #{' #'.join(result.tags)}" if result.tags else ""
+
+            # Use full text or snippet based on parameter
+            if full_text:
+                display_text = result.text
+            else:
+                display_text = result.snippet  # Has >>> <<< markers around matches
+
+            lines.append(f"{i}. {date_str}{starred} [{result.journal_name}]")
+            lines.append(f"   {display_text}{tags}\n")
+
+        return "\n".join(lines)
+
+    except FTSError as e:
+        return f"Search error: {e}"
+
+
+@mcp.tool
+def fts_sync(full_rebuild: bool = False) -> str:
+    """Sync the search index with the Day One database.
+
+    Run this to make new or modified entries searchable.
+    The sync is incremental by default (only processes changes since last sync).
+
+    Args:
+        full_rebuild: If True, clears and rebuilds the entire index.
+                     Use this if the index seems corrupted or out of sync.
+
+    Returns:
+        Sync statistics (entries added, updated, duration)
+    """
+    try:
+        db = get_db()
+        fts = get_fts()
+        stats = fts.sync(dayone_db=db, full_rebuild=full_rebuild)
+
+        mode = "Full rebuild" if full_rebuild else "Incremental sync"
+        return (
+            f"{mode} complete:\n"
+            f"  Added: {stats.added}\n"
+            f"  Updated: {stats.updated}\n"
+            f"  Total indexed: {stats.total_indexed}\n"
+            f"  Duration: {stats.duration_ms}ms"
+        )
+
+    except (DayOneDBError, FTSError) as e:
+        return f"Sync error: {e}"
+
+
+@mcp.tool
+def fts_stats() -> str:
+    """Get search index statistics.
+
+    Returns:
+        Index statistics (entry count, last sync time, size)
+    """
+    try:
+        fts = get_fts()
+        stats = fts.get_stats()
+
+        last_sync = stats.last_sync.strftime("%Y-%m-%d %H:%M:%S") if stats.last_sync else "Never"
+        size_kb = stats.fts_db_size_bytes / 1024
+
+        return (
+            f"FTS Index Statistics:\n"
+            f"  Indexed entries: {stats.indexed_entries}\n"
+            f"  Last sync: {last_sync}\n"
+            f"  Index size: {size_kb:.1f} KB"
+        )
+
+    except FTSError as e:
+        return f"Error getting stats: {e}"
 
 
 # =============================================================================
