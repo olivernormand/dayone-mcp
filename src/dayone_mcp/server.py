@@ -471,8 +471,22 @@ def fts_stats() -> str:
 # =============================================================================
 
 
+def _sync_on_startup() -> None:
+    """Run incremental FTS sync on startup."""
+    try:
+        db = get_db()
+        fts = get_fts()
+        stats = fts.sync(dayone_db=db, full_rebuild=False)
+        if stats.added > 0 or stats.updated > 0:
+            print(f"FTS sync: added {stats.added}, updated {stats.updated} entries")
+    except Exception:
+        # Don't fail startup if sync fails - FTS is optional
+        pass
+
+
 def main():
     """Run the MCP server."""
+    _sync_on_startup()
     mcp.run()
 
 
