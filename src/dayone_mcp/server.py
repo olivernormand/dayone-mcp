@@ -1,0 +1,330 @@
+"""Day One MCP Server using FastMCP."""
+
+from fastmcp import FastMCP
+
+from .db import DayOneDB, DayOneDBError
+from .tools import DayOneCLI, DayOneCLIError
+
+# Initialize FastMCP server
+mcp = FastMCP("Day One")
+
+# Initialize database and CLI (lazy - will fail gracefully if not available)
+_db: DayOneDB | None = None
+_cli: DayOneCLI | None = None
+
+
+def get_db() -> DayOneDB:
+    """Get or initialize the database connection."""
+    global _db
+    if _db is None:
+        _db = DayOneDB()
+    return _db
+
+
+def get_cli() -> DayOneCLI:
+    """Get or initialize the CLI wrapper."""
+    global _cli
+    if _cli is None:
+        _cli = DayOneCLI()
+    return _cli
+
+
+# =============================================================================
+# Read Tools (Database)
+# =============================================================================
+
+
+def _format_entry_text(text: str, full_text: bool, max_chars: int = 500) -> str:
+    """Format entry text with optional truncation."""
+    if full_text:
+        return text
+    if len(text) <= max_chars:
+        return text.replace("\n", " ")
+    return text[:max_chars].replace("\n", " ") + "..."
+
+
+@mcp.tool
+def read_recent_entries(
+    limit: int = 10,
+    journal: str | None = None,
+    full_text: bool = False,
+) -> str:
+    """Read recent journal entries from Day One.
+
+    Args:
+        limit: Maximum number of entries to return (1-50, default 10)
+        journal: Optional journal name to filter by
+        full_text: If True, returns complete entry text. If False, truncates to ~500 chars (default False)
+
+    Returns:
+        Formatted list of recent entries with metadata
+    """
+    try:
+        db = get_db()
+        entries = db.read_recent_entries(limit=limit, journal=journal)
+
+        if not entries:
+            return "No entries found."
+
+        lines = [f"Found {len(entries)} recent entries:\n"]
+
+        for i, entry in enumerate(entries, 1):
+            date_str = entry.creation_date.strftime("%Y-%m-%d %H:%M") if entry.creation_date else "Unknown date"
+            starred = " *" if entry.starred else ""
+            tags = f" #{' #'.join(entry.tags)}" if entry.tags else ""
+
+            text_display = _format_entry_text(entry.text, full_text)
+
+            lines.append(f"{i}. {date_str}{starred} [{entry.journal_name}]")
+            lines.append(f"   {text_display}{tags}\n")
+
+        return "\n".join(lines)
+
+    except DayOneDBError as e:
+        return f"Error reading entries: {e}"
+
+
+@mcp.tool
+def search_entries(
+    query: str,
+    limit: int = 20,
+    journal: str | None = None,
+    full_text: bool = False,
+) -> str:
+    """Search journal entries using simple keyword matching.
+
+    This performs a basic substring search - it finds entries containing
+    the query text anywhere in the content. Case-insensitive.
+
+    Examples:
+        - "run" matches "running", "return", "run"
+        - "morning coffee" matches entries containing "morning coffee" as a substring
+
+    Limitations:
+        - No phrase matching (searching "morning run" finds "morning run" but also
+          "morning jog and run errands" - any entry with both substrings adjacent)
+        - No boolean operators (AND, OR, NOT)
+        - No relevance ranking - results sorted by date (newest first)
+        - No fuzzy/typo tolerance
+
+    Args:
+        query: Text to search for (simple substring match)
+        limit: Maximum number of entries to return (1-50, default 20)
+        journal: Optional journal name to filter by
+        full_text: If True, returns complete entry text. If False, truncates to ~500 chars (default False)
+
+    Returns:
+        Formatted list of matching entries, sorted by date (newest first)
+    """
+    try:
+        db = get_db()
+        entries = db.search_entries(query_text=query, limit=limit, journal=journal)
+
+        if not entries:
+            return f"No entries found matching '{query}'."
+
+        lines = [f"Found {len(entries)} entries matching '{query}':\n"]
+
+        for i, entry in enumerate(entries, 1):
+            date_str = entry.creation_date.strftime("%Y-%m-%d %H:%M") if entry.creation_date else "Unknown date"
+            starred = " *" if entry.starred else ""
+            tags = f" #{' #'.join(entry.tags)}" if entry.tags else ""
+
+            text_display = _format_entry_text(entry.text, full_text)
+
+            lines.append(f"{i}. {date_str}{starred} [{entry.journal_name}]")
+            lines.append(f"   {text_display}{tags}\n")
+
+        return "\n".join(lines)
+
+    except DayOneDBError as e:
+        return f"Error searching entries: {e}"
+
+
+@mcp.tool
+def list_journals() -> str:
+    """List all Day One journals with entry counts.
+
+    Returns:
+        Formatted list of journals with metadata
+    """
+    try:
+        db = get_db()
+        journals = db.list_journals()
+
+        if not journals:
+            return "No journals found."
+
+        lines = ["Your Day One Journals:\n"]
+
+        for journal in journals:
+            last_entry = ""
+            if journal.last_entry_date:
+                last_entry = f" (last entry: {journal.last_entry_date.strftime('%Y-%m-%d')})"
+
+            lines.append(f"  {journal.name}: {journal.entry_count} entries{last_entry}")
+
+        total = sum(j.entry_count for j in journals)
+        lines.append(f"\nTotal: {len(journals)} journals, {total} entries")
+
+        return "\n".join(lines)
+
+    except DayOneDBError as e:
+        return f"Error listing journals: {e}"
+
+
+@mcp.tool
+def get_entry_count(journal: str | None = None) -> str:
+    """Get total entry count from Day One.
+
+    Args:
+        journal: Optional journal name to count entries for
+
+    Returns:
+        Entry count message
+    """
+    try:
+        db = get_db()
+        count = db.get_entry_count(journal=journal)
+
+        journal_text = f" in '{journal}'" if journal else ""
+        return f"Total entries{journal_text}: {count}"
+
+    except DayOneDBError as e:
+        return f"Error counting entries: {e}"
+
+
+@mcp.tool
+def get_entries_on_this_day(
+    date: str | None = None,
+    years_back: int = 5,
+    full_text: bool = False,
+) -> str:
+    """Get entries from this date in previous years ('On This Day').
+
+    Args:
+        date: Target date in MM-DD or YYYY-MM-DD format. Defaults to today.
+        years_back: How many years back to search (default 5)
+        full_text: If True, returns complete entry text. If False, truncates to ~500 chars (default False)
+
+    Returns:
+        Formatted list of entries from this date across years
+    """
+    try:
+        db = get_db()
+        entries = db.get_entries_on_this_day(date=date, years_back=years_back)
+
+        if not entries:
+            date_str = date or "today"
+            return f"No entries found for {date_str} in the past {years_back} years."
+
+        # Group by year
+        entries_by_year: dict[int, list] = {}
+        for entry in entries:
+            if entry.year:
+                entries_by_year.setdefault(entry.year, []).append(entry)
+
+        date_display = date or "today"
+        lines = [f"On This Day ({date_display}) - Found {len(entries)} entries:\n"]
+
+        for year in sorted(entries_by_year.keys(), reverse=True):
+            year_entries = entries_by_year[year]
+            years_ago = year_entries[0].years_ago
+
+            if years_ago == 0:
+                header = f"{year} (This year):"
+            elif years_ago == 1:
+                header = f"{year} (1 year ago):"
+            else:
+                header = f"{year} ({years_ago} years ago):"
+
+            lines.append(header)
+
+            for entry in year_entries:
+                date_str = entry.creation_date.strftime("%B %d at %H:%M") if entry.creation_date else ""
+                starred = " *" if entry.starred else ""
+                tags = f" #{' #'.join(entry.tags)}" if entry.tags else ""
+
+                text_display = _format_entry_text(entry.text, full_text)
+
+                lines.append(f"  {date_str}{starred} [{entry.journal_name}]")
+                lines.append(f"  {text_display}{tags}\n")
+
+        return "\n".join(lines)
+
+    except DayOneDBError as e:
+        return f"Error getting entries: {e}"
+
+
+# =============================================================================
+# Write Tools (CLI)
+# =============================================================================
+
+
+@mcp.tool
+def create_entry(
+    content: str,
+    journal: str | None = None,
+    tags: list[str] | None = None,
+    date: str | None = None,
+    starred: bool = False,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    timezone: str | None = None,
+    all_day: bool = False,
+    attachments: list[str] | None = None,
+) -> str:
+    """Create a new Day One journal entry.
+
+    Args:
+        content: The text content of the journal entry
+        journal: Optional journal name (uses default if not specified)
+        tags: Optional list of tags for the entry
+        date: Optional date in YYYY-MM-DD HH:MM:SS format
+        starred: Mark entry as starred/important
+        latitude: Optional latitude coordinate (requires longitude)
+        longitude: Optional longitude coordinate (requires latitude)
+        timezone: Optional timezone (e.g., 'Europe/London')
+        all_day: Mark as all-day event
+        attachments: Optional list of file paths to attach (max 10)
+
+    Returns:
+        Success message with entry UUID
+    """
+    try:
+        cli = get_cli()
+        uuid = cli.create_entry(
+            content=content,
+            journal=journal,
+            tags=tags,
+            date=date,
+            starred=starred,
+            latitude=latitude,
+            longitude=longitude,
+            timezone=timezone,
+            all_day=all_day,
+            attachments=attachments,
+        )
+
+        attachment_msg = ""
+        if attachments:
+            attachment_msg = f" with {len(attachments)} attachment(s)"
+
+        return f"Created entry{attachment_msg}. UUID: {uuid}"
+
+    except DayOneCLIError as e:
+        return f"Error creating entry: {e}"
+
+
+# =============================================================================
+# Entry Point
+# =============================================================================
+
+
+def main():
+    """Run the MCP server."""
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()
