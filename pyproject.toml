@@ -3,6 +3,7 @@ name = "dayone-mcp"
 version = "0.1.0"
 description = "MCP server for Day One Journal integration"
 readme = "README.md"
+license = {text = "MIT"}
 authors = [
     { name = "Oliver Normand", email = "oliver@normand.uk" }
 ]
