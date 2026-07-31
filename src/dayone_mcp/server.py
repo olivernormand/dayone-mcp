@@ -54,6 +54,21 @@ def _format_entry_text(text: str, full_text: bool, max_chars: int = 500) -> str:
     return text[:max_chars].replace("\n", " ") + "..."
 
 
+def _format_entry(entry, full_text: bool, prefix: str = "", indent: str = "   ") -> list[str]:
+    """Render one entry as display lines.
+
+    The UUID is included so it can be passed to get_entry for the full record.
+    """
+    date_str = entry.creation_date.strftime("%Y-%m-%d %H:%M") if entry.creation_date else "Unknown date"
+    starred = " *" if entry.starred else ""
+    tags = f" #{' #'.join(entry.tags)}" if entry.tags else ""
+
+    return [
+        f"{prefix}{date_str}{starred} [{entry.journal_name}] ({entry.uuid})",
+        f"{indent}{_format_entry_text(entry.text, full_text)}{tags}\n",
+    ]
+
+
 @mcp.tool
 def read_recent_entries(
     limit: int = 10,
@@ -80,14 +95,7 @@ def read_recent_entries(
         lines = [f"Found {len(entries)} recent entries:\n"]
 
         for i, entry in enumerate(entries, 1):
-            date_str = entry.creation_date.strftime("%Y-%m-%d %H:%M") if entry.creation_date else "Unknown date"
-            starred = " *" if entry.starred else ""
-            tags = f" #{' #'.join(entry.tags)}" if entry.tags else ""
-
-            text_display = _format_entry_text(entry.text, full_text)
-
-            lines.append(f"{i}. {date_str}{starred} [{entry.journal_name}]")
-            lines.append(f"   {text_display}{tags}\n")
+            lines.extend(_format_entry(entry, full_text, prefix=f"{i}. "))
 
         return "\n".join(lines)
 
@@ -109,14 +117,13 @@ def search_entries(
 
     Examples:
         - "run" matches "running", "return", "run"
-        - "morning coffee" matches entries containing "morning coffee" as a substring
+        - "morning coffee" matches entries whose text contains that substring
 
     Limitations:
-        - No phrase matching (searching "morning run" finds "morning run" but also
-          "morning jog and run errands" - any entry with both substrings adjacent)
         - No boolean operators (AND, OR, NOT)
         - No relevance ranking - results sorted by date (newest first)
         - No fuzzy/typo tolerance
+        - Prefer fts_search for anything beyond a simple substring lookup
 
     Args:
         query: Text to search for (simple substring match)
@@ -137,19 +144,62 @@ def search_entries(
         lines = [f"Found {len(entries)} entries matching '{query}':\n"]
 
         for i, entry in enumerate(entries, 1):
-            date_str = entry.creation_date.strftime("%Y-%m-%d %H:%M") if entry.creation_date else "Unknown date"
-            starred = " *" if entry.starred else ""
-            tags = f" #{' #'.join(entry.tags)}" if entry.tags else ""
-
-            text_display = _format_entry_text(entry.text, full_text)
-
-            lines.append(f"{i}. {date_str}{starred} [{entry.journal_name}]")
-            lines.append(f"   {text_display}{tags}\n")
+            lines.extend(_format_entry(entry, full_text, prefix=f"{i}. "))
 
         return "\n".join(lines)
 
     except DayOneDBError as e:
         return f"Error searching entries: {e}"
+
+
+@mcp.tool
+def get_entry(uuid: str) -> str:
+    """Retrieve a single journal entry in full by its UUID.
+
+    UUIDs are shown in parentheses by search_entries, fts_search and
+    read_recent_entries. Use this to read the complete text of an entry after
+    finding it via a snippet.
+
+    Args:
+        uuid: The entry UUID
+
+    Returns:
+        The full entry with all metadata
+    """
+    try:
+        db = get_db()
+        entry = db.get_entry(uuid)
+
+        if entry is None:
+            return f"No entry found with UUID '{uuid}'."
+
+        created = entry.creation_date.strftime("%Y-%m-%d %H:%M") if entry.creation_date else "Unknown"
+        modified = entry.modified_date.strftime("%Y-%m-%d %H:%M") if entry.modified_date else "Unknown"
+
+        lines = [
+            f"Entry {entry.uuid}",
+            f"  Journal:  {entry.journal_name}",
+            f"  Created:  {created}",
+            f"  Modified: {modified}",
+        ]
+        if entry.timezone:
+            lines.append(f"  Timezone: {entry.timezone}")
+        if entry.tags:
+            lines.append(f"  Tags:     {', '.join(entry.tags)}")
+        if entry.starred:
+            lines.append("  Starred:  yes")
+        if entry.has_location:
+            lines.append("  Location: attached")
+        if entry.has_weather:
+            lines.append("  Weather:  attached")
+
+        lines.append("")
+        lines.append(entry.text)
+
+        return "\n".join(lines)
+
+    except DayOneDBError as e:
+        return f"Error getting entry: {e}"
 
 
 @mcp.tool
@@ -252,14 +302,7 @@ def get_entries_on_this_day(
             lines.append(header)
 
             for entry in year_entries:
-                date_str = entry.creation_date.strftime("%B %d at %H:%M") if entry.creation_date else ""
-                starred = " *" if entry.starred else ""
-                tags = f" #{' #'.join(entry.tags)}" if entry.tags else ""
-
-                text_display = _format_entry_text(entry.text, full_text)
-
-                lines.append(f"  {date_str}{starred} [{entry.journal_name}]")
-                lines.append(f"  {text_display}{tags}\n")
+                lines.extend(_format_entry(entry, full_text, prefix="  ", indent="  "))
 
         return "\n".join(lines)
 
@@ -363,7 +406,7 @@ def fts_search(
 
     Args:
         query: FTS5 search query (see syntax above)
-        limit: Maximum number of results (default 20)
+        limit: Maximum number of results (1-50, default 20)
         journal: Optional journal name filter
         starred_only: Only return starred entries
         year: Optional year filter (e.g., 2024)
@@ -402,7 +445,7 @@ def fts_search(
             else:
                 display_text = result.snippet  # Has >>> <<< markers around matches
 
-            lines.append(f"{i}. {date_str}{starred} [{result.journal_name}]")
+            lines.append(f"{i}. {date_str}{starred} [{result.journal_name}] ({result.uuid})")
             lines.append(f"   {display_text}{tags}\n")
 
         return "\n".join(lines)
@@ -435,6 +478,7 @@ def fts_sync(full_rebuild: bool = False) -> str:
             f"{mode} complete:\n"
             f"  Added: {stats.added}\n"
             f"  Updated: {stats.updated}\n"
+            f"  Deleted: {stats.deleted}\n"
             f"  Total indexed: {stats.total_indexed}\n"
             f"  Duration: {stats.duration_ms}ms"
         )

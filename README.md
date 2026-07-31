@@ -37,10 +37,14 @@ Add this to your Claude Desktop config (`~/Library/Application Support/Claude/cl
 | Tool | Description |
 |------|-------------|
 | `read_recent_entries` | Get recent journal entries with optional `full_text` parameter |
-| `search_entries` | Basic substring search across entries |
+| `search_entries` | Basic substring search across entry text |
+| `get_entry` | Retrieve one entry in full by UUID |
 | `list_journals` | List all journals with entry counts |
 | `get_entry_count` | Get total entry count (optionally by journal) |
 | `get_entries_on_this_day` | "On This Day" - entries from this date in previous years |
+
+Search and listing tools print each entry's UUID in parentheses, which you can
+pass to `get_entry` to read the complete entry behind a snippet.
 
 ### Write
 
