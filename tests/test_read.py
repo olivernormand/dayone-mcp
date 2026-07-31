@@ -173,3 +173,12 @@ class TestEndToEndSync:
         fts.sync(db)
         assert [r.uuid for r in fts.search("hotel", year=2023)] == ["uuid-midnight"]
         assert fts.search("hotel", year=2024) == []
+
+class TestConfiguration:
+    def test_env_var_selects_database(self, dayone_db_path, monkeypatch):
+        monkeypatch.setenv("DAYONE_DB_PATH", str(dayone_db_path))
+        assert DayOneDB().get_entry_count() == 8
+
+    def test_missing_database_is_a_clear_error(self, tmp_path):
+        with pytest.raises(DayOneDBError, match="not found"):
+            DayOneDB(tmp_path / "nope.sqlite")

@@ -13,29 +13,47 @@ class DayOneCLIError(Exception):
 class DayOneCLI:
     """Wrapper for Day One CLI write operations."""
 
-    def __init__(self, cli_path: str = "dayone"):
+    # Older installations ship the CLI as 'dayone2'.
+    CANDIDATE_PATHS = ("dayone", "dayone2")
+
+    def __init__(self, cli_path: str | None = None):
         """Initialize CLI wrapper.
 
         Args:
-            cli_path: Path to Day One CLI. Defaults to 'dayone'.
+            cli_path: Path to Day One CLI. Falls back to $DAYONE_CLI_PATH, then
+                to 'dayone' and 'dayone2' in turn.
         """
-        self.cli_path = cli_path
-        self._verify_cli()
+        candidates = [cli_path or os.environ.get("DAYONE_CLI_PATH")]
+        if not candidates[0]:
+            candidates = list(self.CANDIDATE_PATHS)
 
-    def _verify_cli(self) -> None:
-        """Verify Day One CLI is available."""
+        errors = []
+        for candidate in candidates:
+            try:
+                self._verify_cli(candidate)
+                self.cli_path = candidate
+                return
+            except DayOneCLIError as e:
+                errors.append(str(e))
+
+        raise DayOneCLIError(
+            f"Day One CLI not found (tried: {', '.join(candidates)}). "
+            "Make sure Day One is installed and the CLI is available. "
+            f"Details: {errors[-1]}"
+        )
+
+    @staticmethod
+    def _verify_cli(cli_path: str) -> None:
+        """Verify the given Day One CLI is available."""
         try:
             subprocess.run(
-                [self.cli_path, "--version"],
+                [cli_path, "--version"],
                 capture_output=True,
                 text=True,
                 check=True,
             )
         except FileNotFoundError:
-            raise DayOneCLIError(
-                f"Day One CLI '{self.cli_path}' not found. "
-                "Make sure Day One is installed and the CLI is available."
-            )
+            raise DayOneCLIError(f"Day One CLI '{cli_path}' not found.")
         except subprocess.CalledProcessError as e:
             raise DayOneCLIError(f"Day One CLI error: {e.stderr}")
 

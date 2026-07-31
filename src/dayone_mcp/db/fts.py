@@ -7,6 +7,7 @@ The index is stored at ~/.dayone-mcp/fts_index.sqlite
 and is completely separate from the Day One database.
 """
 
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
@@ -65,9 +66,13 @@ class FTSIndex:
         """Initialize FTS index.
 
         Args:
-            index_path: Path to FTS database. Uses default if not specified.
+            index_path: Path to FTS database. Falls back to $DAYONE_FTS_PATH,
+                then the default location.
         """
-        self.index_path = index_path or self.DEFAULT_PATH
+        if index_path is None:
+            env_path = os.environ.get("DAYONE_FTS_PATH")
+            index_path = Path(env_path).expanduser() if env_path else self.DEFAULT_PATH
+        self.index_path = index_path
         self._ensure_directory()
         self._ensure_schema()
 

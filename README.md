@@ -97,6 +97,20 @@ fts_sync(full_rebuild=True)
 
 The Day One database is never modified. All writes go through the official CLI.
 
+The search index reconciles against Day One on every sync, so entries you delete
+are removed from search, and entries edited on another device are picked up even
+though they sync with an older modified date.
+
+## Configuration
+
+All optional:
+
+| Variable | Purpose |
+|----------|---------|
+| `DAYONE_CLI_PATH` | Override the CLI binary (otherwise tries `dayone`, then `dayone2`) |
+| `DAYONE_DB_PATH` | Override the Day One database location |
+| `DAYONE_FTS_PATH` | Override the FTS index location |
+
 ## Local Development
 
 ```bash
@@ -107,6 +121,10 @@ uv sync
 
 # Run the server
 uv run dayone-mcp
+```
+
+```bash
+uv run --group dev pytest
 ```
 
 ## License

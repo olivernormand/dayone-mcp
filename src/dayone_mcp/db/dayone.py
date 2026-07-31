@@ -3,6 +3,7 @@
 Provides read-only access to the Day One SQLite database.
 """
 
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -88,9 +89,13 @@ class DayOneDB:
         """Initialize database connection.
 
         Args:
-            db_path: Path to Day One database. Uses default location if not specified.
+            db_path: Path to Day One database. Falls back to $DAYONE_DB_PATH,
+                then the default location.
         """
-        self.db_path = db_path or self.DEFAULT_DB_PATH
+        if db_path is None:
+            env_path = os.environ.get("DAYONE_DB_PATH")
+            db_path = Path(env_path).expanduser() if env_path else self.DEFAULT_DB_PATH
+        self.db_path = db_path
 
         if not self.db_path.exists():
             raise DayOneDBError(
