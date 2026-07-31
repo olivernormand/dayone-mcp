@@ -71,6 +71,11 @@ _ENTRY_COLUMNS = """
 _ENTRY_FROM = "FROM ZENTRY e LEFT JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK"
 
 
+def _like_escape(text: str) -> str:
+    """Escape LIKE wildcards so user input is matched literally."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class DayOneDB:
     """Read-only access to the Day One database."""
 
@@ -263,7 +268,12 @@ class DayOneDB:
     def search_entries(self, query_text: str, limit: int = 20, journal: Optional[str] = None) -> list[Entry]:
         """Search journal entries by text content.
 
-        Uses basic LIKE search on markdown and rich text content.
+        Matches against the entry's readable text only. The SQL LIKE is a
+        prefilter over ZMARKDOWNTEXT; matching ZRICHTEXTJSON directly would hit
+        Day One's internal JSON keys (attributes, embeddedObjects, contents...)
+        and return entries that do not contain the search term at all. The
+        handful of entries with no markdown are pulled in and checked against
+        their extracted text instead.
 
         Args:
             query_text: Text to search for
@@ -284,20 +294,34 @@ class DayOneDB:
 
                 query = f"""
                     SELECT {_ENTRY_COLUMNS} {_ENTRY_FROM}
-                    WHERE (e.ZMARKDOWNTEXT LIKE ? OR e.ZRICHTEXTJSON LIKE ?)
+                    WHERE (
+                        e.ZMARKDOWNTEXT LIKE ? ESCAPE '\\'
+                        OR e.ZMARKDOWNTEXT IS NULL
+                        OR TRIM(e.ZMARKDOWNTEXT) = ''
+                    )
                 """
-                search_pattern = f"%{query_text}%"
-                params: list = [search_pattern, search_pattern]
+                params: list = [f"%{_like_escape(query_text)}%"]
 
                 if journal:
                     query += " AND j.ZNAME = ?"
                     params.append(journal)
 
-                query += " ORDER BY e.ZCREATIONDATE DESC LIMIT ?"
-                params.append(limit)
+                query += " ORDER BY e.ZCREATIONDATE DESC"
 
                 cursor.execute(query, params)
-                return [self._row_to_entry(row, cursor) for row in cursor.fetchall()]
+
+                # Authoritative match on extracted text, so rich-text-only
+                # entries are handled and prefilter false positives are dropped.
+                needle = query_text.lower()
+                entries = []
+                for row in cursor.fetchall():
+                    entry = self._row_to_entry(row, cursor)
+                    if needle in entry.text.lower():
+                        entries.append(entry)
+                        if len(entries) >= limit:
+                            break
+
+                return entries
 
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to search entries: {e}")

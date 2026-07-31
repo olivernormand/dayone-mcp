@@ -18,3 +18,51 @@ class TestTagDiscovery:
         assert tags["uuid-plain"] == ["travel"]
         assert sorted(tags["uuid-midnight"]) == ["ideas", "travel"]
         assert tags["uuid-richonly"] == []
+
+class TestSearchEntries:
+    @pytest.mark.parametrize("term", ["embeddedObjects", "contents", "attributes", "meta"])
+    def test_rich_text_json_keys_never_match(self, db, term):
+        """The core bug: JSON scaffolding must not be searchable as content."""
+        assert db.search_entries(term) == []
+
+    def test_finds_real_markdown_content(self, db):
+        results = db.search_entries("morning run")
+        assert [e.uuid for e in results] == ["uuid-plain"]
+
+    def test_finds_text_in_rich_text_only_entry(self, db):
+        """Entries with no markdown still have searchable extracted text."""
+        results = db.search_entries("captured on my phone")
+        assert [e.uuid for e in results] == ["uuid-richonly"]
+
+    def test_the_noisy_entry_is_still_findable_by_its_real_text(self, db):
+        assert [e.uuid for e in db.search_entries("quiet evening")] == ["uuid-noise"]
+
+    def test_case_insensitive(self, db):
+        assert [e.uuid for e in db.search_entries("MORNING RUN")] == ["uuid-plain"]
+
+    def test_percent_is_matched_literally(self, db):
+        assert [e.uuid for e in db.search_entries("100%")] == ["uuid-percent"]
+
+    def test_backslash_in_query_still_matches(self, db):
+        r"""Day One escapes markdown punctuation, so queries contain backslashes.
+
+        Unescaped, the '\' is eaten by LIKE ... ESCAPE '\' and the row is
+        dropped in SQL - a false negative the Python filter cannot recover.
+        """
+        assert [e.uuid for e in db.search_entries(r"Day 3 \- Universal")] == ["uuid-backslash"]
+
+    def test_wildcards_do_not_broaden_the_match(self, db):
+        assert db.search_entries("battery%hike") == []
+        assert db.search_entries("battery_at") == []
+
+    def test_journal_filter(self, db):
+        assert db.search_entries("notes", journal="Work")
+        assert db.search_entries("notes", journal="Personal") == []
+
+    def test_limit_is_respected_and_clamped(self, db):
+        assert len(db.search_entries("e", limit=2)) == 2
+        assert len(db.search_entries("e", limit=0)) == 1
+        assert len(db.search_entries("e", limit=9999)) <= 50
+
+    def test_blank_query_returns_nothing(self, db):
+        assert db.search_entries("   ") == []

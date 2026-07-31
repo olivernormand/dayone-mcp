@@ -5,6 +5,7 @@ from datetime import datetime
 
 import pytest
 
+from dayone_mcp.db.dayone import _like_escape
 from dayone_mcp.utils import CORE_DATA_EPOCH, core_data_to_datetime, extract_text_content
 
 
@@ -48,3 +49,11 @@ class TestCoreDataDates:
     def test_round_trip(self):
         dt = core_data_to_datetime(700_000_000.0)
         assert dt.timestamp() - CORE_DATA_EPOCH == pytest.approx(700_000_000.0)
+
+class TestLikeEscape:
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [("100%", r"100\%"), ("a_b", r"a\_b"), (r"back\slash", r"back\\slash"), ("plain", "plain")],
+    )
+    def test_wildcards_escaped(self, raw, expected):
+        assert _like_escape(raw) == expected
