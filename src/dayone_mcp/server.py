@@ -1,5 +1,7 @@
 """Day One MCP Server using FastMCP."""
 
+import sys
+
 from fastmcp import FastMCP
 
 from .db import DayOneDB, DayOneDBError, FTSIndex, FTSError
@@ -477,8 +479,14 @@ def _sync_on_startup() -> None:
         db = get_db()
         fts = get_fts()
         stats = fts.sync(dayone_db=db, full_rebuild=False)
-        if stats.added > 0 or stats.updated > 0:
-            print(f"FTS sync: added {stats.added}, updated {stats.updated} entries")
+        if stats.added or stats.updated or stats.deleted:
+            # stderr only: stdout is the JSON-RPC transport for stdio MCP
+            # servers, and anything written there corrupts the protocol stream.
+            print(
+                f"FTS sync: added {stats.added}, updated {stats.updated}, "
+                f"deleted {stats.deleted} entries",
+                file=sys.stderr,
+            )
     except Exception:
         # Don't fail startup if sync fails - FTS is optional
         pass
