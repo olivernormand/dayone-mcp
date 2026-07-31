@@ -66,3 +66,34 @@ class TestSearchEntries:
 
     def test_blank_query_returns_nothing(self, db):
         assert db.search_entries("   ") == []
+
+class TestOnThisDay:
+    def test_uses_day_ones_own_date_not_the_timestamp(self, db):
+        """Entry written at 01:15 is filed on the 23rd, as Day One recorded it."""
+        found = {e.uuid for e in db.get_entries_on_this_day("04-23", years_back=10)}
+        assert found == {"uuid-midnight", "uuid-yearbefore"}
+
+    def test_not_returned_under_the_timestamp_derived_date(self, db):
+        assert db.get_entries_on_this_day("04-24", years_back=10) == []
+
+    def test_years_back_limits_the_window(self, db):
+        found = {e.uuid for e in db.get_entries_on_this_day("2023-04-23", years_back=3)}
+        assert found == {"uuid-midnight"}, "2022 entry is outside a 3-year window"
+
+    def test_years_ago_is_computed(self, db):
+        entry = db.get_entries_on_this_day("04-23", years_back=10)[0]
+        assert entry.year == 2023
+        assert entry.years_ago == datetime.now().year - 2023
+
+    def test_leap_day(self, db):
+        assert [e.uuid for e in db.get_entries_on_this_day("02-29", years_back=10)] == ["uuid-leap"]
+
+    def test_accepts_both_date_formats(self, db):
+        assert db.get_entries_on_this_day("04-23", years_back=10) == db.get_entries_on_this_day(
+            "1999-04-23", years_back=10
+        )
+
+    @pytest.mark.parametrize("bad", ["nope", "13-01", "01-99", "2024"])
+    def test_invalid_dates_rejected(self, db, bad):
+        with pytest.raises(DayOneDBError):
+            db.get_entries_on_this_day(bad)

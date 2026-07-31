@@ -216,7 +216,10 @@ class DayOneDB:
         text_content = extract_text_content(row["rich_text"], row["markdown_text"])
         creation_date = core_data_to_datetime(row["creation_date"])
 
-        year = creation_date.year if creation_date else None
+        # Prefer Day One's own calendar year over one derived from the timestamp.
+        year = row["gregorian_year"]
+        if year is None and creation_date:
+            year = creation_date.year
 
         return Entry(
             uuid=row["uuid"],
@@ -397,6 +400,9 @@ class DayOneDB:
     ) -> list[Entry]:
         """Get entries from this date in previous years ('On This Day').
 
+        Filters on Day One's own ZGREGORIANMONTH/DAY columns, which record the
+        calendar day in the entry's own timezone.
+
         Args:
             date: Target date in MM-DD or YYYY-MM-DD format. Defaults to today.
             years_back: How many years back to search (default 5)
@@ -404,15 +410,7 @@ class DayOneDB:
         Returns:
             List of entries from this date across years
         """
-        if date is None:
-            target = datetime.now()
-            month, day = target.month, target.day
-        elif len(date) == 5 and "-" in date:
-            month, day = int(date.split("-")[0]), int(date.split("-")[1])
-        elif len(date) == 10:
-            month, day = int(date.split("-")[1]), int(date.split("-")[2])
-        else:
-            raise DayOneDBError(f"Invalid date format: {date}. Use MM-DD or YYYY-MM-DD.")
+        month, day = self._parse_month_day(date)
         years_back = max(0, years_back)
         earliest_year = datetime.now().year - years_back
 
@@ -423,12 +421,10 @@ class DayOneDB:
                 cursor.execute(
                     f"""
                     SELECT {_ENTRY_COLUMNS} {_ENTRY_FROM}
-                    WHERE CAST(strftime('%m', e.ZCREATIONDATE + 978307200,
-                                       'unixepoch', 'localtime') AS INTEGER) = ?
-                      AND CAST(strftime('%d', e.ZCREATIONDATE + 978307200,
-                                       'unixepoch', 'localtime') AS INTEGER) = ?
+                    WHERE e.ZGREGORIANMONTH = ?
+                      AND e.ZGREGORIANDAY = ?
                       AND e.ZGREGORIANYEAR >= ?
-                    ORDER BY e.ZCREATIONDATE DESC
+                    ORDER BY e.ZGREGORIANYEAR DESC, e.ZCREATIONDATE DESC
                     """,
                     (month, day, earliest_year),
                 )
@@ -437,6 +433,29 @@ class DayOneDB:
 
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to get entries by date: {e}")
+
+    @staticmethod
+    def _parse_month_day(date: Optional[str]) -> tuple[int, int]:
+        """Parse MM-DD or YYYY-MM-DD into (month, day). Defaults to today."""
+        if date is None:
+            today = datetime.now()
+            return today.month, today.day
+
+        parts = date.split("-")
+        try:
+            if len(parts) == 2:
+                month, day = int(parts[0]), int(parts[1])
+            elif len(parts) == 3:
+                month, day = int(parts[1]), int(parts[2])
+            else:
+                raise ValueError
+        except ValueError:
+            raise DayOneDBError(f"Invalid date format: {date}. Use MM-DD or YYYY-MM-DD.")
+
+        if not (1 <= month <= 12 and 1 <= day <= 31):
+            raise DayOneDBError(f"Invalid date: {date}. Month must be 1-12 and day 1-31.")
+
+        return month, day
 
     def get_entries_modified_since(self, since_timestamp: float) -> list[Entry]:
         """Get all entries modified since a given timestamp.

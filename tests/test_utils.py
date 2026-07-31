@@ -5,8 +5,10 @@ from datetime import datetime
 
 import pytest
 
-from dayone_mcp.db.dayone import _like_escape
+from dayone_mcp.db.dayone import DayOneDB, DayOneDBError, _like_escape
 from dayone_mcp.utils import CORE_DATA_EPOCH, core_data_to_datetime, extract_text_content
+
+
 
 
 class TestExtractTextContent:
@@ -57,3 +59,20 @@ class TestLikeEscape:
     )
     def test_wildcards_escaped(self, raw, expected):
         assert _like_escape(raw) == expected
+
+class TestParseMonthDay:
+    @pytest.mark.parametrize(
+        "value,expected",
+        [("07-31", (7, 31)), ("2024-07-31", (7, 31)), ("1-5", (1, 5))],
+    )
+    def test_valid_formats(self, value, expected):
+        assert DayOneDB._parse_month_day(value) == expected
+
+    def test_defaults_to_today(self):
+        today = datetime.now()
+        assert DayOneDB._parse_month_day(None) == (today.month, today.day)
+
+    @pytest.mark.parametrize("value", ["nonsense", "13-01", "01-45", "2024", "a-b", "1-2-3-4"])
+    def test_invalid_rejected(self, value):
+        with pytest.raises(DayOneDBError):
+            DayOneDB._parse_month_day(value)
