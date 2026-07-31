@@ -5,10 +5,11 @@ Provides read-only access to the Day One SQLite database.
 
 import re
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from ..utils import core_data_to_datetime, extract_text_content
 
@@ -47,6 +48,29 @@ class Journal:
     last_entry_date: Optional[datetime]
 
 
+# Shared column list for entry queries.
+#
+# ZGREGORIAN* are Day One's own record of which calendar day an entry belongs to,
+# in the timezone the entry was written in. Deriving the date from ZCREATIONDATE
+# instead would use the *reading* machine's timezone, which misfiles entries
+# written near midnight or while travelling.
+_ENTRY_COLUMNS = """
+    e.ZUUID as uuid,
+    e.ZRICHTEXTJSON as rich_text,
+    e.ZMARKDOWNTEXT as markdown_text,
+    e.ZCREATIONDATE as creation_date,
+    e.ZMODIFIEDDATE as modified_date,
+    e.ZSTARRED as starred,
+    e.ZTIMEZONE as timezone,
+    j.ZNAME as journal_name,
+    e.ZLOCATION as location,
+    e.ZWEATHER as weather,
+    e.ZGREGORIANYEAR as gregorian_year
+"""
+
+_ENTRY_FROM = "FROM ZENTRY e LEFT JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK"
+
+
 class DayOneDB:
     """Read-only access to the Day One database."""
 
@@ -72,16 +96,19 @@ class DayOneDB:
         self._tag_tag_column: Optional[str] = None
         self._discover_tag_schema()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        """Get a read-only connection to the database."""
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a read-only connection, closing it even if the caller raises."""
         try:
-            # Use URI mode for read-only access
-            uri = f"file:{self.db_path}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True)
-            conn.row_factory = sqlite3.Row
-            return conn
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to connect to Day One database: {e}")
+
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     def _discover_tag_schema(self) -> None:
         """Discover the tag join table name and columns.
@@ -90,39 +117,28 @@ class DayOneDB:
         by schema version. We need to find the right table and columns.
         """
         try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
+            with self._connect() as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT name FROM sqlite_master
+                    WHERE type='table' AND name LIKE 'Z\\_%TAGS' ESCAPE '\\'
+                    ORDER BY name
+                """)
+                tables = [row[0] for row in cursor.fetchall()]
+                if not tables:
+                    return
 
-            # Find tables matching the pattern Z_*TAGS
-            cursor.execute("""
-                SELECT name FROM sqlite_master
-                WHERE type='table' AND name LIKE 'Z_%TAGS'
-                ORDER BY name
-            """)
+                # Use the first matching table (usually there's only one)
+                self._tag_join_table = tables[0]
 
-            tables = [row[0] for row in cursor.fetchall()]
-            conn.close()
+                cursor.execute(f"PRAGMA table_info({self._tag_join_table})")
+                columns = [row[1] for row in cursor.fetchall()]
 
-            if not tables:
-                # No tag join table found - tags won't work but we can continue
-                return
-
-            # Use the first matching table (usually there's only one)
-            self._tag_join_table = tables[0]
-
-            # Get column names for this table
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            cursor.execute(f"PRAGMA table_info({self._tag_join_table})")
-            columns = [row[1] for row in cursor.fetchall()]
-            conn.close()
-
-            # Find the entry column (contains ENTRIES) and tag column (contains TAGS)
-            for col in columns:
-                if "ENTRIES" in col.upper():
-                    self._tag_entry_column = col
-                elif "TAGS" in col.upper():
-                    self._tag_tag_column = col
+                for col in columns:
+                    if "ENTRIES" in col.upper():
+                        self._tag_entry_column = col
+                    elif "TAGS" in col.upper():
+                        self._tag_tag_column = col
 
         except sqlite3.Error:
             # Tag discovery failed - continue without tags
@@ -175,12 +191,14 @@ class DayOneDB:
 
         return None
 
-    def _row_to_entry(self, row: sqlite3.Row, cursor: sqlite3.Cursor, include_years: bool = False) -> Entry:
+    def _row_to_entry(self, row: sqlite3.Row, cursor: sqlite3.Cursor) -> Entry:
         """Convert a database row to an Entry object."""
         text_content = extract_text_content(row["rich_text"], row["markdown_text"])
         creation_date = core_data_to_datetime(row["creation_date"])
 
-        entry = Entry(
+        year = creation_date.year if creation_date else None
+
+        return Entry(
             uuid=row["uuid"],
             text=text_content or "",
             creation_date=creation_date,
@@ -191,13 +209,9 @@ class DayOneDB:
             has_location=bool(row["location"]),
             has_weather=bool(row["weather"]),
             timezone=self._decode_timezone(row["timezone"]),
+            year=year,
+            years_ago=(datetime.now().year - year) if year else None,
         )
-
-        if include_years and creation_date:
-            entry.year = creation_date.year
-            entry.years_ago = datetime.now().year - creation_date.year
-
-        return entry
 
     def read_recent_entries(self, limit: int = 10, journal: Optional[str] = None) -> list[Entry]:
         """Read recent journal entries.
@@ -212,38 +226,21 @@ class DayOneDB:
         limit = max(1, min(50, limit))
 
         try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
+            with self._connect() as conn:
+                cursor = conn.cursor()
 
-            query = """
-                SELECT
-                    e.ZUUID as uuid,
-                    e.ZRICHTEXTJSON as rich_text,
-                    e.ZMARKDOWNTEXT as markdown_text,
-                    e.ZCREATIONDATE as creation_date,
-                    e.ZMODIFIEDDATE as modified_date,
-                    e.ZSTARRED as starred,
-                    e.ZTIMEZONE as timezone,
-                    j.ZNAME as journal_name,
-                    e.ZLOCATION as location,
-                    e.ZWEATHER as weather
-                FROM ZENTRY e
-                LEFT JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK
-            """
+                query = f"SELECT {_ENTRY_COLUMNS} {_ENTRY_FROM}"
+                params: list = []
 
-            params: list = []
-            if journal:
-                query += " WHERE j.ZNAME = ?"
-                params.append(journal)
+                if journal:
+                    query += " WHERE j.ZNAME = ?"
+                    params.append(journal)
 
-            query += " ORDER BY e.ZCREATIONDATE DESC LIMIT ?"
-            params.append(limit)
+                query += " ORDER BY e.ZCREATIONDATE DESC LIMIT ?"
+                params.append(limit)
 
-            cursor.execute(query, params)
-            entries = [self._row_to_entry(row, cursor) for row in cursor.fetchall()]
-
-            conn.close()
-            return entries
+                cursor.execute(query, params)
+                return [self._row_to_entry(row, cursor) for row in cursor.fetchall()]
 
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to read entries: {e}")
@@ -263,42 +260,29 @@ class DayOneDB:
         """
         limit = max(1, min(50, limit))
 
+        if not query_text.strip():
+            return []
+
         try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
+            with self._connect() as conn:
+                cursor = conn.cursor()
 
-            query = """
-                SELECT
-                    e.ZUUID as uuid,
-                    e.ZRICHTEXTJSON as rich_text,
-                    e.ZMARKDOWNTEXT as markdown_text,
-                    e.ZCREATIONDATE as creation_date,
-                    e.ZMODIFIEDDATE as modified_date,
-                    e.ZSTARRED as starred,
-                    e.ZTIMEZONE as timezone,
-                    j.ZNAME as journal_name,
-                    e.ZLOCATION as location,
-                    e.ZWEATHER as weather
-                FROM ZENTRY e
-                LEFT JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK
-                WHERE (e.ZMARKDOWNTEXT LIKE ? OR e.ZRICHTEXTJSON LIKE ?)
-            """
+                query = f"""
+                    SELECT {_ENTRY_COLUMNS} {_ENTRY_FROM}
+                    WHERE (e.ZMARKDOWNTEXT LIKE ? OR e.ZRICHTEXTJSON LIKE ?)
+                """
+                search_pattern = f"%{query_text}%"
+                params: list = [search_pattern, search_pattern]
 
-            search_pattern = f"%{query_text}%"
-            params: list = [search_pattern, search_pattern]
+                if journal:
+                    query += " AND j.ZNAME = ?"
+                    params.append(journal)
 
-            if journal:
-                query += " AND j.ZNAME = ?"
-                params.append(journal)
+                query += " ORDER BY e.ZCREATIONDATE DESC LIMIT ?"
+                params.append(limit)
 
-            query += " ORDER BY e.ZCREATIONDATE DESC LIMIT ?"
-            params.append(limit)
-
-            cursor.execute(query, params)
-            entries = [self._row_to_entry(row, cursor) for row in cursor.fetchall()]
-
-            conn.close()
-            return entries
+                cursor.execute(query, params)
+                return [self._row_to_entry(row, cursor) for row in cursor.fetchall()]
 
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to search entries: {e}")
@@ -310,34 +294,30 @@ class DayOneDB:
             List of Journal objects with metadata
         """
         try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
+            with self._connect() as conn:
+                cursor = conn.cursor()
 
-            cursor.execute("""
-                SELECT
-                    j.ZNAME as name,
-                    j.ZUUIDFORAUXILIARYSYNC as uuid,
-                    COUNT(e.Z_PK) as entry_count,
-                    MAX(e.ZCREATIONDATE) as last_entry_date
-                FROM ZJOURNAL j
-                LEFT JOIN ZENTRY e ON e.ZJOURNAL = j.Z_PK
-                GROUP BY j.Z_PK, j.ZNAME, j.ZUUIDFORAUXILIARYSYNC
-                ORDER BY j.ZNAME
-            """)
+                cursor.execute("""
+                    SELECT
+                        j.ZNAME as name,
+                        j.ZUUIDFORAUXILIARYSYNC as uuid,
+                        COUNT(e.Z_PK) as entry_count,
+                        MAX(e.ZCREATIONDATE) as last_entry_date
+                    FROM ZJOURNAL j
+                    LEFT JOIN ZENTRY e ON e.ZJOURNAL = j.Z_PK
+                    GROUP BY j.Z_PK, j.ZNAME, j.ZUUIDFORAUXILIARYSYNC
+                    ORDER BY j.ZNAME
+                """)
 
-            journals = []
-            for row in cursor.fetchall():
-                journals.append(
+                return [
                     Journal(
                         name=row["name"] or "Journal",
                         uuid=row["uuid"] or "",
                         entry_count=row["entry_count"],
                         last_entry_date=core_data_to_datetime(row["last_entry_date"]),
                     )
-                )
-
-            conn.close()
-            return journals
+                    for row in cursor.fetchall()
+                ]
 
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to list journals: {e}")
@@ -352,25 +332,23 @@ class DayOneDB:
             Number of entries
         """
         try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
+            with self._connect() as conn:
+                cursor = conn.cursor()
 
-            if journal:
-                cursor.execute(
-                    """
-                    SELECT COUNT(*)
-                    FROM ZENTRY e
-                    JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK
-                    WHERE j.ZNAME = ?
-                """,
-                    (journal,),
-                )
-            else:
-                cursor.execute("SELECT COUNT(*) FROM ZENTRY")
+                if journal:
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM ZENTRY e
+                        JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK
+                        WHERE j.ZNAME = ?
+                    """,
+                        (journal,),
+                    )
+                else:
+                    cursor.execute("SELECT COUNT(*) FROM ZENTRY")
 
-            count = cursor.fetchone()[0]
-            conn.close()
-            return count
+                return cursor.fetchone()[0]
 
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to count entries: {e}")
@@ -387,70 +365,36 @@ class DayOneDB:
         Returns:
             List of entries from this date across years
         """
+        if date is None:
+            target = datetime.now()
+            month, day = target.month, target.day
+        elif len(date) == 5 and "-" in date:
+            month, day = int(date.split("-")[0]), int(date.split("-")[1])
+        elif len(date) == 10:
+            month, day = int(date.split("-")[1]), int(date.split("-")[2])
+        else:
+            raise DayOneDBError(f"Invalid date format: {date}. Use MM-DD or YYYY-MM-DD.")
+        years_back = max(0, years_back)
+        earliest_year = datetime.now().year - years_back
+
         try:
-            # Parse date
-            if date is None:
-                target = datetime.now()
-                month, day = target.month, target.day
-            elif len(date) == 5 and "-" in date:  # MM-DD
-                parts = date.split("-")
-                month, day = int(parts[0]), int(parts[1])
-            elif len(date) == 10:  # YYYY-MM-DD
-                parts = date.split("-")
-                month, day = int(parts[1]), int(parts[2])
-            else:
-                raise DayOneDBError(f"Invalid date format: {date}. Use MM-DD or YYYY-MM-DD.")
+            with self._connect() as conn:
+                cursor = conn.cursor()
 
-            conn = self._get_connection()
-            cursor = conn.cursor()
+                cursor.execute(
+                    f"""
+                    SELECT {_ENTRY_COLUMNS} {_ENTRY_FROM}
+                    WHERE CAST(strftime('%m', e.ZCREATIONDATE + 978307200,
+                                       'unixepoch', 'localtime') AS INTEGER) = ?
+                      AND CAST(strftime('%d', e.ZCREATIONDATE + 978307200,
+                                       'unixepoch', 'localtime') AS INTEGER) = ?
+                      AND e.ZGREGORIANYEAR >= ?
+                    ORDER BY e.ZCREATIONDATE DESC
+                    """,
+                    (month, day, earliest_year),
+                )
 
-            current_year = datetime.now().year
-
-            # Build date range conditions for each year
-            date_conditions = []
-            params: list = []
-
-            for year in range(current_year - years_back, current_year + 1):
-                try:
-                    start_date = datetime(year, month, day)
-                    end_date = start_date + timedelta(days=1)
-
-                    # Convert to Core Data timestamp
-                    start_ts = start_date.timestamp() - 978307200
-                    end_ts = end_date.timestamp() - 978307200
-
-                    date_conditions.append("(e.ZCREATIONDATE >= ? AND e.ZCREATIONDATE < ?)")
-                    params.extend([start_ts, end_ts])
-                except ValueError:
-                    # Invalid date for this year (e.g., Feb 29 in non-leap year)
-                    continue
-
-            if not date_conditions:
-                return []
-
-            query = f"""
-                SELECT
-                    e.ZUUID as uuid,
-                    e.ZRICHTEXTJSON as rich_text,
-                    e.ZMARKDOWNTEXT as markdown_text,
-                    e.ZCREATIONDATE as creation_date,
-                    e.ZMODIFIEDDATE as modified_date,
-                    e.ZSTARRED as starred,
-                    e.ZTIMEZONE as timezone,
-                    j.ZNAME as journal_name,
-                    e.ZLOCATION as location,
-                    e.ZWEATHER as weather
-                FROM ZENTRY e
-                LEFT JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK
-                WHERE ({' OR '.join(date_conditions)})
-                ORDER BY e.ZCREATIONDATE DESC
-            """
-
-            cursor.execute(query, params)
-            entries = [self._row_to_entry(row, cursor, include_years=True) for row in cursor.fetchall()]
-
-            conn.close()
-            return entries
+                return [self._row_to_entry(row, cursor) for row in cursor.fetchall()]
 
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to get entries by date: {e}")
@@ -468,32 +412,17 @@ class DayOneDB:
             List of Entry objects modified after the timestamp
         """
         try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-
-            query = """
-                SELECT
-                    e.ZUUID as uuid,
-                    e.ZRICHTEXTJSON as rich_text,
-                    e.ZMARKDOWNTEXT as markdown_text,
-                    e.ZCREATIONDATE as creation_date,
-                    e.ZMODIFIEDDATE as modified_date,
-                    e.ZSTARRED as starred,
-                    e.ZTIMEZONE as timezone,
-                    j.ZNAME as journal_name,
-                    e.ZLOCATION as location,
-                    e.ZWEATHER as weather
-                FROM ZENTRY e
-                LEFT JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK
-                WHERE e.ZMODIFIEDDATE > ?
-                ORDER BY e.ZMODIFIEDDATE ASC
-            """
-
-            cursor.execute(query, (since_timestamp,))
-            entries = [self._row_to_entry(row, cursor) for row in cursor.fetchall()]
-
-            conn.close()
-            return entries
+            with self._connect() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"""
+                    SELECT {_ENTRY_COLUMNS} {_ENTRY_FROM}
+                    WHERE e.ZMODIFIEDDATE > ?
+                    ORDER BY e.ZMODIFIEDDATE ASC
+                    """,
+                    (since_timestamp,),
+                )
+                return [self._row_to_entry(row, cursor) for row in cursor.fetchall()]
 
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to get modified entries: {e}")
