@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from ..utils import core_data_to_datetime
+from ..utils import CORE_DATA_EPOCH, core_data_to_datetime
 
 
 class FTSError(Exception):
@@ -144,12 +144,6 @@ class FTSIndex:
             (str(timestamp),),
         )
 
-    def _is_indexed(self, conn: sqlite3.Connection, uuid: str) -> bool:
-        """Check if an entry is already indexed."""
-        cursor = conn.cursor()
-        cursor.execute("SELECT 1 FROM indexed_entries WHERE uuid = ?", (uuid,))
-        return cursor.fetchone() is not None
-
     def _delete_entry(self, conn: sqlite3.Connection, uuid: str) -> None:
         """Delete an entry from the index."""
         cursor = conn.cursor()
@@ -197,6 +191,16 @@ class FTSIndex:
     def sync(self, dayone_db, full_rebuild: bool = False) -> SyncStats:
         """Sync entries from Day One database to FTS index.
 
+        Works by reconciling the full set of {uuid: modified_date} against what
+        is indexed, rather than by asking for entries newer than a watermark.
+        A watermark misses two real cases: entries deleted in Day One (nothing
+        reports them, so they stay searchable forever) and entries edited on
+        another device, which sync across carrying their original modified date
+        and can therefore land *behind* the watermark.
+
+        Reading the keys is cheap because it touches no text columns; the
+        expensive full-entry fetch is limited to what actually changed.
+
         Args:
             dayone_db: DayOneDB instance to read from
             full_rebuild: If True, clears and rebuilds entire index
@@ -208,43 +212,40 @@ class FTSIndex:
 
         start_time = time.time()
 
+        current = dayone_db.get_entry_index_keys()
+
         conn = self._get_connection()
         cursor = conn.cursor()
 
-        added = 0
-        updated = 0
-        deleted = 0
-
         try:
             if full_rebuild:
-                # Clear everything
                 cursor.execute("DELETE FROM entries_fts")
                 cursor.execute("DELETE FROM indexed_entries")
                 cursor.execute("DELETE FROM sync_meta")
                 conn.commit()
-                last_sync = 0.0
+                indexed: dict[str, float] = {}
             else:
-                last_sync = self._get_last_sync_time(conn)
+                cursor.execute("SELECT uuid, modified_date FROM indexed_entries")
+                indexed = {row["uuid"]: row["modified_date"] for row in cursor.fetchall()}
 
-            # Get entries modified since last sync
-            entries = dayone_db.get_entries_modified_since(last_sync)
+            to_delete = [uuid for uuid in indexed if uuid not in current]
+            to_add = [uuid for uuid in current if uuid not in indexed]
+            to_update = [
+                uuid
+                for uuid, modified in current.items()
+                if uuid in indexed and indexed[uuid] != modified
+            ]
 
-            for entry in entries:
-                if self._is_indexed(conn, entry.uuid):
+            for uuid in to_delete:
+                self._delete_entry(conn, uuid)
+
+            for entry in dayone_db.get_entries_by_uuids(to_add + to_update):
+                if entry.uuid in indexed:
                     self._delete_entry(conn, entry.uuid)
-                    updated += 1
-                else:
-                    added += 1
 
-                # Get creation date as Core Data timestamp for storage
                 creation_ts = None
                 if entry.creation_date:
-                    creation_ts = entry.creation_date.timestamp() - 978307200
-
-                # Get modified date as Core Data timestamp
-                modified_ts = 0.0
-                if entry.modified_date:
-                    modified_ts = entry.modified_date.timestamp() - 978307200
+                    creation_ts = entry.creation_date.timestamp() - CORE_DATA_EPOCH
 
                 self._insert_entry(
                     conn,
@@ -254,28 +255,24 @@ class FTSIndex:
                     tags=entry.tags,
                     creation_date=creation_ts,
                     starred=entry.starred,
-                    year=entry.creation_date.year if entry.creation_date else None,
-                    modified_date=modified_ts,
+                    year=entry.year,
+                    # Store the raw value from Day One so the next comparison is
+                    # exact, with no datetime round-trip drift.
+                    modified_date=current[entry.uuid],
                 )
 
-            # Update sync time to now (as Core Data timestamp)
-            now_ts = time.time() - 978307200
-            self._set_last_sync_time(conn, now_ts)
-
+            self._set_last_sync_time(conn, time.time() - CORE_DATA_EPOCH)
             conn.commit()
 
-            # Get total count
             cursor.execute("SELECT COUNT(*) FROM indexed_entries")
             total = cursor.fetchone()[0]
 
-            duration_ms = int((time.time() - start_time) * 1000)
-
             return SyncStats(
-                added=added,
-                updated=updated,
-                deleted=deleted,
+                added=len(to_add),
+                updated=len(to_update),
+                deleted=len(to_delete),
                 total_indexed=total,
-                duration_ms=duration_ms,
+                duration_ms=int((time.time() - start_time) * 1000),
             )
 
         except sqlite3.Error as e:
@@ -349,7 +346,7 @@ class FTSIndex:
             if date_from:
                 # Convert YYYY-MM-DD to Core Data timestamp
                 from_dt = datetime.strptime(date_from, "%Y-%m-%d")
-                from_ts = from_dt.timestamp() - 978307200
+                from_ts = from_dt.timestamp() - CORE_DATA_EPOCH
                 sql += " AND creation_date >= ?"
                 params.append(from_ts)
 
@@ -357,12 +354,12 @@ class FTSIndex:
                 # Convert YYYY-MM-DD to Core Data timestamp (end of day)
                 to_dt = datetime.strptime(date_to, "%Y-%m-%d")
                 to_dt = to_dt.replace(hour=23, minute=59, second=59)
-                to_ts = to_dt.timestamp() - 978307200
+                to_ts = to_dt.timestamp() - CORE_DATA_EPOCH
                 sql += " AND creation_date <= ?"
                 params.append(to_ts)
 
             sql += " ORDER BY rank LIMIT ?"
-            params.append(limit)
+            params.append(max(1, min(50, limit)))
 
             cursor.execute(sql, params)
 

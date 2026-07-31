@@ -143,3 +143,33 @@ class TestIndexKeys:
 
     def test_fetch_by_uuids_empty(self, db):
         assert db.get_entries_by_uuids([]) == []
+
+class TestEndToEndSync:
+    """FTS sync driven by the real DayOneDB, not a stub."""
+
+    def test_index_matches_the_journal(self, db, tmp_path):
+        fts = FTSIndex(tmp_path / "fts.sqlite")
+        stats = fts.sync(db)
+
+        assert stats.added == 8
+        assert stats.total_indexed == 8
+        assert fts.sync(db).added == 0
+
+    def test_indexed_content_is_searchable(self, db, tmp_path):
+        fts = FTSIndex(tmp_path / "fts.sqlite")
+        fts.sync(db)
+
+        assert [r.uuid for r in fts.search('"morning run"')] == ["uuid-plain"]
+        # 'travel' appears only as a tag, so the tags column must be indexed
+        assert {r.uuid for r in fts.search("travel")} == {"uuid-plain", "uuid-midnight"}
+
+    def test_json_noise_is_not_indexed(self, db, tmp_path):
+        fts = FTSIndex(tmp_path / "fts.sqlite")
+        fts.sync(db)
+        assert fts.search("embeddedObjects") == []
+
+    def test_year_filter_uses_day_ones_calendar_year(self, db, tmp_path):
+        fts = FTSIndex(tmp_path / "fts.sqlite")
+        fts.sync(db)
+        assert [r.uuid for r in fts.search("hotel", year=2023)] == ["uuid-midnight"]
+        assert fts.search("hotel", year=2024) == []
