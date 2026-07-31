@@ -97,3 +97,49 @@ class TestOnThisDay:
     def test_invalid_dates_rejected(self, db, bad):
         with pytest.raises(DayOneDBError):
             db.get_entries_on_this_day(bad)
+
+class TestGetEntry:
+    def test_returns_full_entry(self, db):
+        entry = db.get_entry("uuid-noise")
+        assert entry.text == "a quiet evening at home"
+        assert entry.journal_name == "Personal"
+        assert entry.starred is True
+        assert entry.has_location and entry.has_weather
+        assert entry.year == 2024
+
+    def test_unknown_uuid_returns_none(self, db):
+        assert db.get_entry("does-not-exist") is None
+
+class TestJournalsAndCounts:
+    def test_list_journals(self, db):
+        journals = {j.name: j for j in db.list_journals()}
+        assert journals["Personal"].entry_count == 7
+        assert journals["Work"].entry_count == 1
+        assert journals["Work"].last_entry_date is not None
+
+    def test_entry_counts(self, db):
+        assert db.get_entry_count() == 8
+        assert db.get_entry_count(journal="Work") == 1
+        assert db.get_entry_count(journal="Nonexistent") == 0
+
+    def test_recent_entries_are_newest_first(self, db):
+        entries = db.read_recent_entries(limit=3)
+        dates = [e.creation_date for e in entries]
+        assert dates == sorted(dates, reverse=True)
+
+    def test_recent_entries_limit_clamped(self, db):
+        assert len(db.read_recent_entries(limit=0)) == 1
+        assert len(db.read_recent_entries(limit=9999)) == 8
+
+class TestIndexKeys:
+    def test_keys_cover_every_entry(self, db):
+        keys = db.get_entry_index_keys()
+        assert len(keys) == 8
+        assert all(isinstance(v, float) for v in keys.values())
+
+    def test_fetch_by_uuids(self, db):
+        entries = db.get_entries_by_uuids(["uuid-plain", "uuid-leap", "missing"])
+        assert {e.uuid for e in entries} == {"uuid-plain", "uuid-leap"}
+
+    def test_fetch_by_uuids_empty(self, db):
+        assert db.get_entries_by_uuids([]) == []

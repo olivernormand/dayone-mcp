@@ -70,6 +70,9 @@ _ENTRY_COLUMNS = """
 
 _ENTRY_FROM = "FROM ZENTRY e LEFT JOIN ZJOURNAL j ON e.ZJOURNAL = j.Z_PK"
 
+# Max host parameters per statement, kept well below SQLite's limit.
+_UUID_CHUNK = 500
+
 
 def _like_escape(text: str) -> str:
     """Escape LIKE wildcards so user input is matched literally."""
@@ -329,6 +332,27 @@ class DayOneDB:
         except sqlite3.Error as e:
             raise DayOneDBError(f"Failed to search entries: {e}")
 
+    def get_entry(self, uuid: str) -> Optional[Entry]:
+        """Fetch a single entry by UUID.
+
+        Args:
+            uuid: The entry UUID
+
+        Returns:
+            The Entry, or None if no entry has that UUID
+        """
+        try:
+            with self._connect() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"SELECT {_ENTRY_COLUMNS} {_ENTRY_FROM} WHERE e.ZUUID = ?", (uuid,)
+                )
+                row = cursor.fetchone()
+                return self._row_to_entry(row, cursor) if row else None
+
+        except sqlite3.Error as e:
+            raise DayOneDBError(f"Failed to get entry: {e}")
+
     def list_journals(self) -> list[Journal]:
         """List all journals with entry counts.
 
@@ -456,6 +480,57 @@ class DayOneDB:
             raise DayOneDBError(f"Invalid date: {date}. Month must be 1-12 and day 1-31.")
 
         return month, day
+
+    def get_entry_index_keys(self) -> dict[str, float]:
+        """Get {uuid: modified_date} for every entry.
+
+        Deliberately avoids the text columns so the whole journal can be scanned
+        cheaply. Used by the FTS index to work out what changed, including
+        entries that were deleted or edited on another device (whose modified
+        date can predate the last sync).
+
+        Returns:
+            Mapping of entry UUID to raw Core Data modified timestamp
+        """
+        try:
+            with self._connect() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT ZUUID, ZMODIFIEDDATE FROM ZENTRY")
+                return {row[0]: (row[1] if row[1] is not None else 0.0) for row in cursor.fetchall()}
+
+        except sqlite3.Error as e:
+            raise DayOneDBError(f"Failed to read entry index keys: {e}")
+
+    def get_entries_by_uuids(self, uuids: list[str]) -> list[Entry]:
+        """Fetch full entries for the given UUIDs.
+
+        Args:
+            uuids: Entry UUIDs to fetch
+
+        Returns:
+            List of Entry objects (missing UUIDs are simply absent)
+        """
+        if not uuids:
+            return []
+
+        try:
+            with self._connect() as conn:
+                cursor = conn.cursor()
+                entries: list[Entry] = []
+
+                for start in range(0, len(uuids), _UUID_CHUNK):
+                    chunk = uuids[start : start + _UUID_CHUNK]
+                    placeholders = ",".join("?" * len(chunk))
+                    cursor.execute(
+                        f"SELECT {_ENTRY_COLUMNS} {_ENTRY_FROM} WHERE e.ZUUID IN ({placeholders})",
+                        chunk,
+                    )
+                    entries.extend(self._row_to_entry(row, cursor) for row in cursor.fetchall())
+
+                return entries
+
+        except sqlite3.Error as e:
+            raise DayOneDBError(f"Failed to fetch entries: {e}")
 
     def get_entries_modified_since(self, since_timestamp: float) -> list[Entry]:
         """Get all entries modified since a given timestamp.
