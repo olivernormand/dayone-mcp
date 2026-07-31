@@ -113,8 +113,12 @@ class DayOneDB:
     def _discover_tag_schema(self) -> None:
         """Discover the tag join table name and columns.
 
-        Core Data generates join tables with names like Z_XTAGS where X varies
-        by schema version. We need to find the right table and columns.
+        Core Data generates join tables named Z_<n>TAGS, where <n> varies by
+        schema version. Several tables can match that pattern (Day One also has
+        Z_<n>EXCLUDETAGS and a books/tags table), so a candidate only counts if
+        it has both an entry column and a tag column. Among valid candidates the
+        most populated one wins, which keeps empty decoy tables from shadowing
+        the real one.
         """
         try:
             with self._connect() as conn:
@@ -124,21 +128,32 @@ class DayOneDB:
                     WHERE type='table' AND name LIKE 'Z\\_%TAGS' ESCAPE '\\'
                     ORDER BY name
                 """)
-                tables = [row[0] for row in cursor.fetchall()]
-                if not tables:
-                    return
+                candidates = [row[0] for row in cursor.fetchall()]
 
-                # Use the first matching table (usually there's only one)
-                self._tag_join_table = tables[0]
+                best: Optional[tuple[int, str, str, str]] = None
 
-                cursor.execute(f"PRAGMA table_info({self._tag_join_table})")
-                columns = [row[1] for row in cursor.fetchall()]
+                for table in candidates:
+                    if "EXCLUDE" in table.upper():
+                        continue
 
-                for col in columns:
-                    if "ENTRIES" in col.upper():
-                        self._tag_entry_column = col
-                    elif "TAGS" in col.upper():
-                        self._tag_tag_column = col
+                    cursor.execute(f"PRAGMA table_info({table})")
+                    columns = [row[1] for row in cursor.fetchall()]
+
+                    entry_column = next((c for c in columns if "ENTRIES" in c.upper()), None)
+                    tag_column = next(
+                        (c for c in columns if "TAGS" in c.upper() and c != entry_column), None
+                    )
+                    if not entry_column or not tag_column:
+                        continue
+
+                    cursor.execute(f"SELECT COUNT(*) FROM {table}")
+                    row_count = cursor.fetchone()[0]
+
+                    if best is None or row_count > best[0]:
+                        best = (row_count, table, entry_column, tag_column)
+
+                if best:
+                    _, self._tag_join_table, self._tag_entry_column, self._tag_tag_column = best
 
         except sqlite3.Error:
             # Tag discovery failed - continue without tags

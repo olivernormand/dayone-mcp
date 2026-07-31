@@ -1,0 +1,50 @@
+"""Tests for text extraction and date conversion helpers."""
+
+import json
+from datetime import datetime
+
+import pytest
+
+from dayone_mcp.utils import CORE_DATA_EPOCH, core_data_to_datetime, extract_text_content
+
+
+class TestExtractTextContent:
+    def test_prefers_markdown(self):
+        assert extract_text_content('{"text": "from json"}', "from markdown") == "from markdown"
+
+    def test_falls_back_to_json_when_markdown_blank(self):
+        assert extract_text_content('{"text": "from json"}', "   ") == "from json"
+
+    def test_handles_missing_both(self):
+        assert extract_text_content(None, None) == ""
+
+    @pytest.mark.parametrize(
+        "payload,expected",
+        [
+            ({"text": "direct"}, "direct"),
+            ({"attributedString": {"string": "attributed"}}, "attributed"),
+            ({"ops": [{"insert": "quill "}, {"insert": "delta"}]}, "quill delta"),
+            ({"delta": {"ops": [{"insert": "nested delta"}]}}, "nested delta"),
+            ({"contents": [{"text": "a "}, {"text": "b"}]}, "a b"),
+            ({"NSString": "ns string"}, "ns string"),
+        ],
+    )
+    def test_rich_text_formats(self, payload, expected):
+        assert extract_text_content(json.dumps(payload), None) == expected
+
+    def test_plain_string_json(self):
+        assert extract_text_content('"just a string"', None) == "just a string"
+
+    def test_malformed_json_does_not_raise(self):
+        assert isinstance(extract_text_content("{not json at all", None), str)
+
+class TestCoreDataDates:
+    def test_epoch_is_2001(self):
+        assert core_data_to_datetime(0) == datetime.fromtimestamp(CORE_DATA_EPOCH)
+
+    def test_none_passes_through(self):
+        assert core_data_to_datetime(None) is None
+
+    def test_round_trip(self):
+        dt = core_data_to_datetime(700_000_000.0)
+        assert dt.timestamp() - CORE_DATA_EPOCH == pytest.approx(700_000_000.0)
